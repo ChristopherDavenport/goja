@@ -250,3 +250,33 @@ func TestWeakMapWellKnownSymbolKeyConcurrent(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+// BenchmarkWeakMapGetWithLargeNeighbour: an operation on one WeakMap must not
+// cost in proportion to the entries of other WeakMaps. Each weak.Make and
+// runtime.AddCleanup walks the span's list of specials, so a per-call
+// weak.Make(wm) and a per-entry cleanup on the map made get() on a small map
+// cost ~128µs once a neighbouring map held 40k entries (Ember/Glimmer pages
+// keep many WeakMaps).
+func BenchmarkWeakMapGetWithLargeNeighbour(b *testing.B) {
+	vm := New()
+	_, err := vm.RunString(`
+	var big = new WeakMap(), keep = [];
+	for (var i = 0; i < 40000; i++) { var k = {}; keep.push(k); big.set(k, i); }
+	var small = [], keys = [];
+	for (var j = 0; j < 8; j++) { var m = new WeakMap(), k2 = {}; m.set(k2, j); small.push(m); keys.push(k2); }
+	function probe() { var s = 0; for (var j = 0; j < 8; j++) s += small[j].get(keys[j]); return s; }
+	`)
+	if err != nil {
+		b.Fatal(err)
+	}
+	probe, ok := AssertFunction(vm.Get("probe"))
+	if !ok {
+		b.Fatal("probe is not a function")
+	}
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := probe(nil); err != nil {
+			b.Fatal(err)
+		}
+	}
+}

@@ -9,8 +9,9 @@ import (
 type weakMapRefsValue struct {
 	value Value
 
-	// Keep these so that they can be stopped after an entry is removed from the weakMap to prevent memory leaks
-	keyCleanup, wmCleanup runtime.Cleanup
+	// keyCleanup removes the key from the map's key set when the key dies; stopped
+	// when the entry is removed.
+	keyCleanup runtime.Cleanup
 }
 
 type weakMapRefs struct {
@@ -24,44 +25,83 @@ func newWeakMapRefs() *weakMapRefs {
 	}
 }
 
+// wmKeys is the set of keys a weakMap holds, allocated apart from the weakMap so
+// that the map's single cleanup can reach it without keeping the map alive.
+type wmKeys struct {
+	sync.Mutex
+	keys map[weak.Pointer[weakMapRefs]]struct{}
+}
+
 type weakMap struct {
 	// Make sure it's not zero-sized and is not tiny-allocated so that runtime.Cleanup runs on it
 	_ [16]byte
+	// weak.Make and runtime.AddCleanup each walk the span's list of specials,
+	// which holds the specials of every object in the span, so their cost grows
+	// with the entries of neighbouring maps. The map keeps one weak pointer to
+	// itself and one cleanup, instead of one weak.Make per call and one cleanup
+	// per entry.
+	self weak.Pointer[weakMap]
+	ks   *wmKeys
+}
+
+func (wm *weakMap) ptr() weak.Pointer[weakMap] {
+	if wm.self == (weak.Pointer[weakMap]{}) {
+		wm.self = weak.Make(wm)
+	}
+	return wm.self
+}
+
+func (wm *weakMap) keySet() *wmKeys {
+	if wm.ks == nil {
+		ks := &wmKeys{keys: make(map[weak.Pointer[weakMapRefs]]struct{})}
+		wm.ks = ks
+		p := wm.ptr()
+		runtime.AddCleanup(wm, func(ks *wmKeys) {
+			ks.Lock()
+			keys := make([]weak.Pointer[weakMapRefs], 0, len(ks.keys))
+			for k := range ks.keys {
+				keys = append(keys, k)
+			}
+			ks.keys = nil
+			ks.Unlock()
+			for _, k := range keys {
+				refs := k.Value()
+				if refs == nil {
+					continue
+				}
+				refs.Lock()
+				if v, exists := refs.m[p]; exists {
+					v.keyCleanup.Stop()
+					delete(refs.m, p)
+				}
+				refs.Unlock()
+			}
+		}, ks)
+	}
+	return wm.ks
 }
 
 func (wm *weakMap) set(refs *weakMapRefs, value Value) {
-	type wmCleanupArg struct {
+	type keyCleanupArg struct {
+		ks     *wmKeys
 		refPtr weak.Pointer[weakMapRefs]
-		wmPtr  weak.Pointer[weakMap]
 	}
-
-	p := weak.Make(wm)
+	p := wm.ptr()
 	refs.Lock()
 	if v, exists := refs.m[p]; !exists {
-		// This is to ensure keys do not keep values alive after weakMap becomes unreachable
-		wmCleanup := runtime.AddCleanup(wm, func(arg wmCleanupArg) {
-			refs := arg.refPtr.Value()
-			if refs == nil {
-				return
+		ks := wm.keySet()
+		rp := weak.Make(refs)
+		ks.Lock()
+		ks.keys[rp] = struct{}{}
+		ks.Unlock()
+		keyCleanup := runtime.AddCleanup(refs, func(a keyCleanupArg) {
+			a.ks.Lock()
+			if a.ks.keys != nil {
+				delete(a.ks.keys, a.refPtr)
 			}
-			refs.Lock()
-			if v, exists := refs.m[arg.wmPtr]; exists {
-				v.keyCleanup.Stop()
-				delete(refs.m, arg.wmPtr)
-			}
-			refs.Unlock()
-		}, wmCleanupArg{weak.Make(refs), p})
-
-		// This is to prevent wmCleanup from taking memory after key becomes unreachable (which makes wmCleanup a no-op)
-		keyCleanup := runtime.AddCleanup(refs, func(c runtime.Cleanup) {
-			c.Stop()
-		}, wmCleanup)
-
-		refs.m[p] = &weakMapRefsValue{
-			value:      value,
-			keyCleanup: keyCleanup,
-			wmCleanup:  wmCleanup,
-		}
+			a.ks.Unlock()
+		}, keyCleanupArg{ks, rp})
+		refs.m[p] = &weakMapRefsValue{value: value, keyCleanup: keyCleanup}
 	} else {
 		v.value = value
 	}
@@ -70,7 +110,7 @@ func (wm *weakMap) set(refs *weakMapRefs, value Value) {
 
 func (wm *weakMap) get(refs *weakMapRefs) (res Value) {
 	if refs != nil {
-		p := weak.Make(wm)
+		p := wm.ptr()
 		refs.Lock()
 		if v, exists := refs.m[p]; exists {
 			res = v.value
@@ -82,12 +122,16 @@ func (wm *weakMap) get(refs *weakMapRefs) (res Value) {
 
 func (wm *weakMap) remove(refs *weakMapRefs) (removed bool) {
 	if refs != nil {
-		p := weak.Make(wm)
+		p := wm.ptr()
 		refs.Lock()
 		if v, exists := refs.m[p]; exists {
 			delete(refs.m, p)
-			v.wmCleanup.Stop()
 			v.keyCleanup.Stop()
+			if wm.ks != nil {
+				wm.ks.Lock()
+				delete(wm.ks.keys, weak.Make(refs))
+				wm.ks.Unlock()
+			}
 			removed = true
 		}
 		refs.Unlock()
@@ -97,7 +141,7 @@ func (wm *weakMap) remove(refs *weakMapRefs) (removed bool) {
 
 func (wm *weakMap) has(refs *weakMapRefs) (exists bool) {
 	if refs != nil {
-		p := weak.Make(wm)
+		p := wm.ptr()
 		refs.Lock()
 		_, exists = refs.m[p]
 		refs.Unlock()
